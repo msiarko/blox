@@ -17,7 +17,7 @@ pub const AppState = *State;
 const Router = volt.Router(AppState);
 
 pub fn router(allocator: Allocator, state: AppState) !Router {
-    var r: Router = .init(allocator, state);
+    var r: Router = .init(state);
     errdefer r.deinit(allocator);
 
     try r.get(allocator, "/ws", webSockets);
@@ -35,15 +35,21 @@ fn webSockets(
     peer_uri_header: volt.extract.Header("Blox-Peer-Uri"),
 ) !volt.Response {
     const peer_uri = peer_uri_header.value;
+    const peer = Peer.parse(state.allocator, peer_uri) catch {
+        return .badRequest(ctx.req_arena, "Invalid Blox-Peer-Uri header", null);
+    };
+    defer peer.release(ctx.io, state.allocator);
+
+    var peer_key_buffer: [64]u8 = undefined;
+    const peer_key = peer.print(&peer_key_buffer) catch {
+        return .badRequest(ctx.req_arena, "Invalid Blox-Peer-Uri host", null);
+    };
+
     const ws_ext = try WebSocketExtractor.init(ctx);
     var ws = ws_ext.socket;
-    var peer = try Peer.parse(state.allocator, peer_uri);
-    defer peer.deinit(ctx.io, state.allocator);
 
-    try state.addPeer(ctx.io, &peer);
-    var peer_key_buffer: [64]u8 = undefined;
-    const peer_key = try peer.print(&peer_key_buffer);
-    defer state.removePeer(ctx.io, peer_key) catch {};
+    try state.addPeer(ctx.io, peer);
+    defer state.removePeerIfMatch(ctx.io, peer_key, peer) catch {};
 
     log.info("Peer {s} connected", .{peer_key});
     var sub_task = try ctx.io.concurrent(subscribe, .{
@@ -54,22 +60,28 @@ fn webSockets(
     });
     defer sub_task.cancel(ctx.io) catch {};
 
-    try state.broadcastChain(ctx.io);
+    state.sendToPeer(ctx.io, peer) catch |err| {
+        log.warn("Failed to send initial chain to peer {s}: {s}", .{ peer_key, @errorName(err) });
+    };
+
+    var msg_buf: std.ArrayList(u8) = .empty;
+    defer msg_buf.deinit(state.allocator);
 
     while (true) {
-        const msg = ws.readSmallMessage() catch |err| {
-            switch (err) {
-                WebSocket.ReadSmallTextMessageError.ConnectionClose => {
-                    log.info("Peer {s} disconnected", .{peer_key});
-                },
-                else => log.warn("Error reading message from peer {s}: {s}", .{ peer_key, @errorName(err) }),
-            }
+        const msg = p2p.readWsMessage(ws.input, state.allocator, &msg_buf, true) catch |err| {
+            log.warn("Error reading message from peer {s}: {s}", .{ peer_key, @errorName(err) });
             break;
         };
         switch (msg.opcode) {
+            .connection_close => {
+                log.info("Peer {s} disconnected", .{peer_key});
+                break;
+            },
             .text => {
-                log.info("Received chain update from inbound peer {s}", .{peer_key});
-                try p2p.update(ctx.io, state.allocator, state, msg.data);
+                log.info("Received update from inbound peer {s}", .{peer_key});
+                p2p.update(ctx.io, state.allocator, state, peer, msg.data) catch |err| {
+                    log.warn("Ignoring invalid message from inbound peer {s}: {s}", .{ peer_key, @errorName(err) });
+                };
             },
             else => continue,
         }
@@ -103,8 +115,7 @@ fn createBlock(
     ctx: volt.Context,
     state: AppState,
 ) !volt.Response {
-    try state.mineBlock(ctx.io);
-    try state.broadcastNewBlock(ctx.io);
+    try state.mineAndBroadcastBlock(ctx.io);
     return .ok(ctx.req_arena, "Block mined successfully", null);
 }
 
@@ -122,8 +133,17 @@ fn createTransaction(
 ) !volt.Response {
     const payload = transaction_request.value;
     state.createTransaction(ctx.io, payload.recipient, payload.amount) catch |err| {
-        if (err == error.AmountExceedsBalance) return .text(ctx.req_arena, .unprocessable_entity, @errorName(err), null);
-        return .text(ctx.req_arena, .internal_server_error, @errorName(err), null);
+        return switch (err) {
+            error.AmountExceedsBalance => .text(ctx.req_arena, .unprocessable_content, @errorName(err), null),
+            error.InvalidRecipientAddress,
+            error.InvalidCharacter,
+            error.InvalidLength,
+            error.NonCanonical,
+            error.IdentityElement,
+            error.NotSquare,
+            => .text(ctx.req_arena, .bad_request, @errorName(err), null),
+            else => .text(ctx.req_arena, .internal_server_error, @errorName(err), null),
+        };
     };
 
     return .ok(ctx.req_arena, "Transaction created successfully", null);

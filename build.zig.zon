@@ -2,11 +2,11 @@
     .name = .blox,
     .version = "0.0.0",
     .fingerprint = 0x4d1d5cb61ec14f7a,
-    .minimum_zig_version = "0.17.0-dev.1454+5faa79730",
+    .minimum_zig_version = "0.18.0-dev",
     .dependencies = .{
         .volt = .{
-            .url = "git+https://github.com/msiarko/volt#f6ff3257726a25e9a4166b8612af6c47596ac7d8",
-            .hash = "volt-0.0.13-ZvV_WY6xAgDIk1w_F_Tl5M3XtuNGbioRTPcboRE25LEQ",
+            .url = "git+https://github.com/msiarko/volt#2a1f65db243bd2e63062ba765bca2f659cae63e7",
+            .hash = "volt-0.0.14-ZvV_WcqwAgCzeGsKrzRu65uBQUQJ5vpiIdv6XjjhdMc6",
         },
     },
     .paths = .{

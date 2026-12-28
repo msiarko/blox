@@ -26,34 +26,51 @@ pub const Json = struct {
     pub const InputJson = struct {
         timestamp: i64,
         amount: u64,
-        address: [PublicKey.compressed_sec1_encoded_length]u8,
-        signature: [Signature.encoded_length]u8,
+        address: []const u8,
+        signature: []const u8,
     };
 
     pub const OutputJson = struct {
         amount: u64,
-        address: [PublicKey.compressed_sec1_encoded_length]u8,
+        address: []const u8,
     };
 
-    id: [uuid.length]u8,
+    id: []const u8,
     input: InputJson,
     outputs: []const OutputJson,
 
     pub fn toTransaction(self: *const Json, allocator: Allocator) !Self {
-        const id = self.id;
+        if (self.id.len != uuid.length) return error.InvalidTransactionId;
+        var id: uuid.Guid = undefined;
+        @memcpy(&id, self.id);
+
+        if (self.input.address.len != PublicKey.compressed_sec1_encoded_length * 2)
+            return error.InvalidAddressLength;
+        var input_addr_bytes: [PublicKey.compressed_sec1_encoded_length]u8 = undefined;
+        _ = try std.fmt.hexToBytes(&input_addr_bytes, self.input.address);
+
+        if (self.input.signature.len != Signature.encoded_length * 2)
+            return error.InvalidSignatureLength;
+        var sig_bytes: [Signature.encoded_length]u8 = undefined;
+        _ = try std.fmt.hexToBytes(&sig_bytes, self.input.signature);
 
         const input = Input{
             .timestamp = self.input.timestamp,
             .amount = self.input.amount,
-            .address = try PublicKey.fromSec1(&self.input.address),
-            .signature = Signature.fromBytes(self.input.signature),
+            .address = try PublicKey.fromSec1(&input_addr_bytes),
+            .signature = Signature.fromBytes(sig_bytes),
         };
 
         var outputs = try std.ArrayList(Output).initCapacity(allocator, self.outputs.len);
+        errdefer outputs.deinit(allocator);
         for (self.outputs) |o| {
+            if (o.address.len != PublicKey.compressed_sec1_encoded_length * 2)
+                return error.InvalidAddressLength;
+            var out_addr_bytes: [PublicKey.compressed_sec1_encoded_length]u8 = undefined;
+            _ = try std.fmt.hexToBytes(&out_addr_bytes, o.address);
             outputs.appendAssumeCapacity(.{
                 .amount = o.amount,
-                .address = try PublicKey.fromSec1(&o.address),
+                .address = try PublicKey.fromSec1(&out_addr_bytes),
             });
         }
 
@@ -85,6 +102,7 @@ pub fn init(
         .input = undefined,
         .outputs = try .initCapacity(allocator, 2),
     };
+    errdefer transaction.outputs.deinit(allocator);
 
     transaction.outputs.appendAssumeCapacity(.{
         .amount = sender.balance - amount,
@@ -100,13 +118,10 @@ pub fn init(
 }
 
 pub fn verify(self: *const Self, allocator: Allocator) !bool {
-    var allocating: Io.Writer.Allocating = .init(allocator);
-    defer allocating.deinit();
-
-    try self.printOutputs(&allocating.writer);
-    const outputs = allocating.written();
+    _ = allocator;
+    const digest = self.signingHash();
     self.input.signature.verify(
-        &h.hash(&.{outputs}),
+        &digest,
         self.input.address,
     ) catch return false;
 
@@ -135,10 +150,14 @@ pub fn update(
     if (amount > sender_output.amount) return error.AmountExceedsBalance;
 
     sender_output.amount -= amount;
+    errdefer sender_output.amount += amount;
+
     try self.outputs.append(
         allocator,
         .{ .amount = amount, .address = recipient },
     );
+    errdefer _ = self.outputs.pop();
+
     try Self.sign(io, allocator, self, sender);
 }
 
@@ -147,26 +166,30 @@ pub fn deinit(self: *Self, allocator: Allocator) void {
     self.* = undefined;
 }
 
-fn sign(io: std.Io, allocator: Allocator, transaction: *Self, sender: *const Wallet) !void {
-    var allocating: Io.Writer.Allocating = .init(allocator);
-    defer allocating.deinit();
+fn signingHash(self: *const Self) h.Hash {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update(&self.id);
+    hasher.update(&std.mem.toBytes(self.input.timestamp));
+    hasher.update(&std.mem.toBytes(self.input.amount));
+    const sender_addr = self.input.address.toCompressedSec1();
+    hasher.update(&sender_addr);
+    for (self.outputs.items) |*o| {
+        hasher.update(&std.mem.toBytes(o.amount));
+        const out_addr = o.address.toCompressedSec1();
+        hasher.update(&out_addr);
+    }
+    return hasher.finalResult();
+}
 
-    try transaction.printOutputs(&allocating.writer);
-    const outputs = allocating.written();
+fn sign(io: std.Io, allocator: Allocator, transaction: *Self, sender: *const Wallet) !void {
+    _ = allocator;
     transaction.input = .{
         .timestamp = Io.Timestamp.now(io, .real).toMilliseconds(),
         .amount = sender.balance,
         .address = sender.public_key,
-        .signature = try sender.sign(h.hash(&.{outputs})),
+        .signature = undefined,
     };
-}
-
-fn printOutputs(self: *const Self, writer: *Io.Writer) !void {
-    for (self.outputs.items) |*o| {
-        try writer.printInt(o.amount, 10, .lower, .{});
-        const addr = o.address.toCompressedSec1();
-        try writer.printHex(&addr, .lower);
-    }
+    transaction.input.signature = try sender.sign(transaction.signingHash());
 }
 
 pub fn jsonStringify(self: *const Self, stringify: *Stringify) !void {
@@ -347,4 +370,49 @@ test "update modifies outputs and re-signs transaction" {
     try std.testing.expectEqualSlices(u8, &rec2_addr, &out_addr2);
 
     try std.testing.expect(try transaction.verify(std.testing.allocator));
+}
+
+test "json round-trip preserves and verifies transaction" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const wallet: Wallet = .init(io, 1000);
+    var default_rand = Random.DefaultPrng.init(std.testing.random_seed);
+    const recipient = ecdsa.KeyPair.generate(io).public_key;
+
+    var transaction = try Self.init(io, allocator, default_rand.random(), &wallet, recipient, 250);
+    defer transaction.deinit(allocator);
+
+    var out: Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    var stringify: Stringify = .{ .writer = &out.writer, .options = .{} };
+    try stringify.write(&transaction);
+
+    var parsed = try std.json.parseFromSlice(Json, allocator, out.written(), .{});
+    defer parsed.deinit();
+
+    var decoded = try parsed.value.toTransaction(allocator);
+    defer decoded.deinit(allocator);
+
+    try std.testing.expectEqualSlices(u8, &transaction.id, &decoded.id);
+    try std.testing.expectEqual(transaction.input.amount, decoded.input.amount);
+    try std.testing.expectEqual(transaction.outputs.items.len, decoded.outputs.items.len);
+    try std.testing.expect(try decoded.verify(allocator));
+}
+
+test "verify returns false when id or timestamp is tampered" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const wallet: Wallet = .init(io, 1000);
+    var default_rand = Random.DefaultPrng.init(std.testing.random_seed);
+    const recipient = ecdsa.KeyPair.generate(io).public_key;
+
+    var tx1 = try Self.init(io, allocator, default_rand.random(), &wallet, recipient, 200);
+    defer tx1.deinit(allocator);
+    tx1.id[0] = if (tx1.id[0] == 'a') 'b' else 'a';
+    try std.testing.expect(!try tx1.verify(allocator));
+
+    var tx2 = try Self.init(io, allocator, default_rand.random(), &wallet, recipient, 200);
+    defer tx2.deinit(allocator);
+    tx2.input.timestamp += 1;
+    try std.testing.expect(!try tx2.verify(allocator));
 }

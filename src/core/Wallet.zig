@@ -57,7 +57,7 @@ pub fn createTransaction(
         );
         try transaction_pool.addOrUpdate(allocator, new_tx);
     } else {
-        const tx = try Transaction.init(
+        var tx = try Transaction.init(
             io,
             allocator,
             rand,
@@ -65,6 +65,7 @@ pub fn createTransaction(
             recipient,
             amount,
         );
+        errdefer tx.deinit(allocator);
         try transaction_pool.addOrUpdate(allocator, tx);
     }
 }
@@ -98,7 +99,7 @@ test "init public key is derived from key pair" {
 
 test "createTransaction adds new transaction to pool" {
     const wallet = Self.init(std.testing.io, 1000);
-    var pool: TransactionPool = .init(std.testing.allocator);
+    var pool: TransactionPool = .init;
     defer pool.deinit(std.testing.allocator);
 
     const recipient_key_pair = ecdsa.KeyPair.generate(std.testing.io);
@@ -125,7 +126,7 @@ test "createTransaction adds new transaction to pool" {
 
 test "createTransaction updates existing transaction in pool" {
     const wallet = Self.init(std.testing.io, 1000);
-    var pool: TransactionPool = .init(std.testing.allocator);
+    var pool: TransactionPool = .init;
     defer pool.deinit(std.testing.allocator);
 
     const recipient_key_pair = ecdsa.KeyPair.generate(std.testing.io);

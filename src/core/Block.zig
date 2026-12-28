@@ -71,7 +71,8 @@ pub fn isHashValid(self: *const Self) bool {
         self.difficulty,
         self.data,
     );
-    return std.mem.eql(u8, &generated_hash, &self.hash);
+    return std.mem.eql(u8, &generated_hash, &self.hash) and
+        checkDifficulty(self.hash, self.difficulty);
 }
 
 pub fn eql(self: *const Self, other: *const Self) bool {
@@ -90,7 +91,7 @@ const GenerateHashResult = struct {
     difficulty: Difficulty,
 };
 
-fn checkDifficulty(hash: h.Hash, difficulty: Difficulty) bool {
+pub fn checkDifficulty(hash: h.Hash, difficulty: Difficulty) bool {
     const zero_bytes = difficulty / 8;
     const zero_bits = difficulty % 8;
     if (zero_bytes > hash.len) return false;
@@ -133,11 +134,11 @@ fn generateHash(
     }
 }
 
-fn adjustDifficulty(prev_block: *const Self, timestamp: i64) Difficulty {
-    if (prev_block.timestamp + options.mine_rate_ms > timestamp)
-        return prev_block.difficulty +| 1;
+pub fn adjustDifficulty(prev_block: *const Self, timestamp: i64) Difficulty {
+    if (prev_block.timestamp +| options.mine_rate_ms > timestamp)
+        return @min(h.digest_length * 8, prev_block.difficulty +| 1);
 
-    return prev_block.difficulty -| 1;
+    return @max(1, prev_block.difficulty -| 1);
 }
 
 fn hashBlockData(
@@ -218,4 +219,29 @@ test "init block with empty data fails" {
 
     const block = Self.init(io, allocator, &genesis_block, data);
     try std.testing.expectError(error.EmptyData, block);
+}
+
+test "adjustDifficulty never drops below 1" {
+    const allocator = std.testing.allocator;
+    var prev = try genesis(allocator);
+    defer prev.deinit(allocator);
+    prev.difficulty = 1;
+
+    try std.testing.expectEqual(@as(Difficulty, 1), adjustDifficulty(&prev, prev.timestamp + 100_000));
+}
+
+test "isHashValid rejects hash that does not satisfy difficulty" {
+    const allocator = std.testing.allocator;
+    var block = try genesis(allocator);
+    defer block.deinit(allocator);
+    block.difficulty = 128;
+    block.hash = hashBlockData(
+        block.timestamp,
+        block.prev_hash,
+        block.nonce,
+        block.difficulty,
+        block.data,
+    );
+
+    try std.testing.expect(!block.isHashValid());
 }

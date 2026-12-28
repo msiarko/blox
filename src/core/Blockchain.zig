@@ -5,6 +5,9 @@ const Io = std.Io;
 
 const options = @import("options");
 pub const Block = @import("Block.zig");
+const Transaction = @import("Transaction.zig");
+const uuid = @import("uuid.zig");
+const PublicKey = std.crypto.sign.ecdsa.EcdsaSecp256k1Sha256.PublicKey;
 const Hash = Block.Hash;
 
 const Self = @This();
@@ -46,55 +49,113 @@ pub fn getLastBlock(self: *const Self) !Block {
 
 pub fn isValid(self: *const Self, allocator: Allocator) !bool {
     if (self.blocks.len == 0) return false;
-    var balances = std.AutoHashMap([33]u8, u64).init(allocator);
-    defer balances.deinit();
+
+    var expected_genesis = try Block.genesis(allocator);
+    defer expected_genesis.deinit(allocator);
+    const first = self.blocks.get(0);
+    if (!first.eql(&expected_genesis)) return false;
+
+    var balances: std.AutoHashMap([33]u8, u64) = .empty;
+    defer balances.deinit(allocator);
+
+    var seen_tx_ids: std.AutoHashMap(uuid.Guid, void) = .empty;
+    defer seen_tx_ids.deinit(allocator);
 
     for (1..self.blocks.len) |i| {
+        const prev = self.blocks.get(i - 1);
         const curr = self.blocks.get(i);
-        const prev_hash = self.blocks.items(.hash)[i - 1];
-        if (!std.mem.eql(u8, &curr.prev_hash, &prev_hash) or !curr.isHashValid())
+        if (!std.mem.eql(u8, &curr.prev_hash, &prev.hash) or
+            !curr.isHashValid() or
+            curr.difficulty != Block.adjustDifficulty(&prev, curr.timestamp) or
+            curr.data.len == 0)
             return false;
 
-        if (curr.data.len > 0) {
-            var parsed = std.json.parseFromSlice(
-                []const @import("Transaction.zig").Json,
-                allocator,
-                curr.data,
-                .{ .allocate = .alloc_always },
-            ) catch |err| switch (err) {
+        var parsed = std.json.parseFromSlice(
+            []const Transaction.Json,
+            allocator,
+            curr.data,
+            .{ .allocate = .alloc_always },
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return false,
+        };
+        defer parsed.deinit();
+
+        for (parsed.value) |tx_json| {
+            var tx = tx_json.toTransaction(allocator) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return false,
             };
-            defer parsed.deinit();
+            defer tx.deinit(allocator);
 
-            for (parsed.value) |tx_json| {
-                var tx = tx_json.toTransaction(allocator) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => return false,
-                };
-                defer tx.deinit(allocator);
+            const id_entry = try seen_tx_ids.getOrPut(allocator, tx.id);
+            if (id_entry.found_existing) return false;
 
-                if (!try tx.verify(allocator)) return false;
+            if (!try tx.verify(allocator)) return false;
 
-                const addr = tx.input.address.toCompressedSec1();
-                const bal = balances.get(addr) orelse options.initial_balance;
-                if (tx.input.amount > bal) return false;
+            const addr = tx.input.address.toCompressedSec1();
+            const bal = balances.get(addr) orelse options.initial_balance;
+            if (tx.input.amount > bal) return false;
 
-                var out_sum: u64 = 0;
-                for (tx.outputs.items) |o| out_sum += o.amount;
-                if (out_sum != tx.input.amount) return false;
+            var out_sum: u64 = 0;
+            for (tx.outputs.items) |o| {
+                out_sum = std.math.add(u64, out_sum, o.amount) catch return false;
+            }
+            if (out_sum != tx.input.amount) return false;
 
-                try balances.put(addr, bal - tx.input.amount);
-                for (tx.outputs.items) |o| {
-                    const o_addr = o.address.toCompressedSec1();
-                    const ob = balances.get(o_addr) orelse options.initial_balance;
-                    try balances.put(o_addr, ob + o.amount);
-                }
+            try balances.put(allocator, addr, bal - tx.input.amount);
+            for (tx.outputs.items) |o| {
+                const o_addr = o.address.toCompressedSec1();
+                const ob = balances.get(o_addr) orelse options.initial_balance;
+                const new_bal = std.math.add(u64, ob, o.amount) catch return false;
+                try balances.put(allocator, o_addr, new_bal);
             }
         }
     }
 
     return true;
+}
+
+pub fn calculateBalance(self: *const Self, allocator: Allocator, public_key: PublicKey) !u64 {
+    var balances: std.AutoHashMap([33]u8, u64) = .empty;
+    defer balances.deinit(allocator);
+
+    for (1..self.blocks.len) |i| {
+        const curr = self.blocks.get(i);
+        if (curr.data.len == 0) continue;
+
+        var parsed = std.json.parseFromSlice(
+            []const Transaction.Json,
+            allocator,
+            curr.data,
+            .{ .allocate = .alloc_always },
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        defer parsed.deinit();
+
+        for (parsed.value) |tx_json| {
+            var tx = tx_json.toTransaction(allocator) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+            defer tx.deinit(allocator);
+
+            const addr = tx.input.address.toCompressedSec1();
+            const bal = balances.get(addr) orelse options.initial_balance;
+            try balances.put(allocator, addr, bal -| tx.input.amount);
+
+            for (tx.outputs.items) |o| {
+                const o_addr = o.address.toCompressedSec1();
+                const ob = balances.get(o_addr) orelse options.initial_balance;
+                try balances.put(allocator, o_addr, ob +| o.amount);
+            }
+        }
+    }
+
+    const target_addr = public_key.toCompressedSec1();
+    return balances.get(target_addr) orelse options.initial_balance;
 }
 
 pub fn fromSlice(allocator: Allocator, slice: []const Block) !Self {
@@ -128,24 +189,51 @@ pub fn replace(
 ) !void {
     if (self.blocks.len >= chain.blocks.len) return error.ShortBlockchain;
     if (!try chain.isValid(allocator)) return error.InvalidChain;
-    for (0..self.blocks.len) |i| {
-        const self_block = self.blocks.get(i);
-        const chain_block = chain.blocks.get(i);
-        if (!self_block.eql(&chain_block))
-            return error.InvalidChain;
+    if (self.blocks.len > 0) {
+        const self_genesis = self.blocks.get(0);
+        const chain_genesis = chain.blocks.get(0);
+        if (!self_genesis.eql(&chain_genesis)) return error.InvalidChain;
     }
 
-    for (self.blocks.len..chain.blocks.len) |i| {
-        const b = chain.blocks.get(i);
-        const data = try allocator.dupe(u8, b.data);
-        errdefer allocator.free(data);
-        try self.blocks.append(allocator, .{
+    var common_len: usize = 0;
+    while (common_len < self.blocks.len) : (common_len += 1) {
+        const self_block = self.blocks.get(common_len);
+        const chain_block = chain.blocks.get(common_len);
+        if (!self_block.eql(&chain_block)) break;
+    }
+
+    try self.blocks.ensureTotalCapacity(allocator, chain.blocks.len);
+
+    const new_count = chain.blocks.len - common_len;
+    const cloned_data = try allocator.alloc([]u8, new_count);
+    var cloned_count: usize = 0;
+    errdefer {
+        for (cloned_data[0..cloned_count]) |d| allocator.free(d);
+        allocator.free(cloned_data);
+    }
+
+    for (common_len..chain.blocks.len, 0..) |src_idx, dst_idx| {
+        const b = chain.blocks.get(src_idx);
+        cloned_data[dst_idx] = try allocator.dupe(u8, b.data);
+        cloned_count += 1;
+    }
+    defer allocator.free(cloned_data);
+
+    for (common_len..self.blocks.len) |i| {
+        var old_block = self.blocks.get(i);
+        old_block.deinit(allocator);
+    }
+    self.blocks.len = common_len;
+
+    for (common_len..chain.blocks.len, 0..) |src_idx, dst_idx| {
+        const b = chain.blocks.get(src_idx);
+        self.blocks.appendAssumeCapacity(.{
             .timestamp = b.timestamp,
             .prev_hash = b.prev_hash,
             .hash = b.hash,
             .nonce = b.nonce,
             .difficulty = b.difficulty,
-            .data = data,
+            .data = cloned_data[dst_idx],
         });
     }
 }
@@ -321,4 +409,68 @@ test "replace frees memomy on OOM during append" {
         return;
     };
     return error.TestExpectedOomFailure;
+}
+
+test "blockchain validates blocks containing real transactions and rejects replays" {
+    const Wallet = @import("Wallet.zig");
+    const TransactionPool = @import("TransactionPool.zig");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const wallet = Wallet.init(io, 500);
+    const recipient = std.crypto.sign.ecdsa.EcdsaSecp256k1Sha256.KeyPair.generate(io).public_key;
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+
+    var pool: TransactionPool = .init;
+    defer pool.deinit(allocator);
+    try wallet.createTransaction(io, allocator, prng.random(), recipient, 100, &pool);
+
+    var out: Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    var stringify: std.json.Stringify = .{ .writer = &out.writer, .options = .{} };
+    try stringify.write(&pool);
+
+    var chain: Self = try .init(allocator);
+    defer chain.deinit(allocator);
+
+    try chain.add(io, allocator, out.written());
+    try std.testing.expect(try chain.isValid(allocator));
+    try std.testing.expectEqual(@as(u64, 400), try chain.calculateBalance(allocator, wallet.public_key));
+    try std.testing.expectEqual(@as(u64, 600), try chain.calculateBalance(allocator, recipient));
+
+    // Replaying the exact same transaction in a second block must be rejected
+    try chain.add(io, allocator, out.written());
+    try std.testing.expect(!try chain.isValid(allocator));
+}
+
+test "blockchain rejects tampered genesis block" {
+    const allocator = std.testing.allocator;
+    var chain: Self = try .init(allocator);
+    defer chain.deinit(allocator);
+
+    const g = chain.blocks.get(0);
+    @constCast(g.data)[0] = 'X';
+    try std.testing.expect(!try chain.isValid(allocator));
+}
+
+test "blockchain replace resolves forks to longer valid chain" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var chain_a: Self = try .init(allocator);
+    defer chain_a.deinit(allocator);
+    try chain_a.add(io, allocator, "[]");
+
+    var chain_b: Self = try .init(allocator);
+    defer chain_b.deinit(allocator);
+    try chain_b.add(io, allocator, "[]");
+    try chain_b.add(io, allocator, "[]");
+
+    try chain_a.replace(allocator, &chain_b);
+    try std.testing.expectEqual(chain_b.blocks.len, chain_a.blocks.len);
+    for (0..chain_b.blocks.len) |i| {
+        const a_blk = chain_a.blocks.get(i);
+        const b_blk = chain_b.blocks.get(i);
+        try std.testing.expect(a_blk.eql(&b_blk));
+    }
 }
